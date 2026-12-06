@@ -4,6 +4,10 @@ This fork tracks [Waishnav/devspace](https://github.com/Waishnav/devspace) (MIT)
 extension for the jeecgbootXH AI dev flow. Like a JeecgBoot secondary development: upstream code stays
 as is, our code lives in its own directory, and upstream releases are pulled in with a script.
 
+**Rule (owner, 2026-12-06):** CAO is retired. Any CAO-style feature (notifications, events, wake-ups and the
+like) is built here in the fork under `src/xh/`, not as a separate service. Keep it behind the events switch and
+isolated from scheduling, as above.
+
 ## Layout
 
 | Where | What |
