@@ -11,8 +11,8 @@ echo "rebasing xh: $OLD -> $NEW"
 git rebase --onto "$NEW" "$OLD" xh
 pnpm install --frozen-lockfile
 pnpm exec tsc -p tsconfig.json --noEmit
-pnpm exec tsx --import ./bin/silence-sqlite-warning.js --test --test-concurrency=1 \
-  src/xh/service.test.ts src/xh/index.test.ts src/server.test.ts src/server-oauth.test.ts src/mcp-modern-server.test.ts
+env -u XH_EVENTS_ENABLED pnpm exec tsx --import ./bin/silence-sqlite-warning.js --test --test-concurrency=1 \
+  src/xh/service.test.ts src/xh/index.test.ts src/xh/routine.test.ts src/server.test.ts src/server-oauth.test.ts src/mcp-modern-server.test.ts
 pnpm lint
 pnpm build
 TAG="xh-${NEW#v}.1"

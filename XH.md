@@ -12,7 +12,7 @@ as is, our code lives in its own directory, and upstream releases are pulled in 
 | `xh` (default branch) | Latest upstream release tag + our commits. Deployed from here. |
 | `src/xh/` | All fork code: `events.ts` `signing.ts` `netguard.ts` `service.ts` `index.ts` + tests. |
 | `XH.md`, `xh/` | This document, the sync script and the on/off switch. |
-| Upstream files | Only lines ending in `// [xh]`: 3 in `src/server.ts`, 1 in `oxlint.config.ts`. `git grep -n "\[xh\]"` lists them. |
+| Upstream files | Lines ending in `// [xh]` (3 in `src/server.ts`, 1 in `oxlint.config.ts`) and `version` in `package.json` (`<upstream>-xh.<n>`). |
 
 Tags: `xh-<upstream version>.<n>`, e.g. `xh-1.1.1.1` = upstream v1.1.1 + fork build 1.
 
@@ -56,8 +56,17 @@ Settings (environment, all optional except the switch): `XH_EVENTS_ENABLED=1`, `
 (default `~/.devspace/xh-events-state.json`, 0600, holds webhook secrets), `XH_EVENTS_ALLOWED_PORTS` (443),
 `XH_EVENTS_SUBSCRIPTION_TTL_SECONDS` (3600), `XH_EVENTS_MAX_ATTEMPTS` (8).
 
-Not covered here: waking claude.ai windows. An MCP server only answers calls; Claude threads are woken by
-`agent_events.py notify` (routine trigger) in the jeecgbootXH repo.
+- **Claude window wake-up** (`src/xh/routine.ts`): claude.ai does not use MCP Events (it only opens
+  `subscriptions/listen`, which carries list-changed notices and never starts a turn), so the fork wakes Claude
+  threads through claude.ai routine API triggers instead. Config: `/etc/ai-agent-events/notify.json`
+  (`XH_EVENTS_ROUTINE_CONFIG` overrides), the same file and format as `agent_events.py notify`, whose own service
+  stays disabled so only one pusher runs. Each `claude_routine` sink: `id`, `url`
+  (`https://api.anthropic.com/v1/claude_code/routines/trig_…/fire`), `token_file` (root-owned, 0600, one line),
+  optional `kinds` / `sources` / `cards`, `min_interval` (≥120 s; a trigger allows 30 fires an hour).
+  Events are batched for `batch_seconds` (20); `security` / `stuck` / `quota` go at once. The message is a
+  metadata summary in the same wording as `agent_events.py`; agents' words are never sent (read `ref`).
+  A failed fire keeps the backlog and backs off; a missing config just leaves wake-up off; a bad config turns off
+  wake-up only. The token is created by the owner at claude.ai/code/routines and never goes into chat or Git.
 
 ## Sync upstream
 

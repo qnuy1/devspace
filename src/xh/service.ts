@@ -8,6 +8,7 @@ import {
   EVENT_DEFINITIONS, EVENT_NAMES, ValidationError, canonicalArguments, envelope, fromJournalLine, matches,
   type EventArguments, type XhEvent,
 } from "./events.js";
+import { RoutineNotifier, loadRoutineConfig, type Fire, type RoutineRecord, type SinkState } from "./routine.js";
 import { GuardError, httpsTransport, parseCallback, pin, systemResolver, type Resolver, type Transport } from "./netguard.js";
 import { SecretError, decodeSecret, webhookHeaders } from "./signing.js";
 
@@ -37,6 +38,8 @@ export interface XhConfig {
   backoffCapSec: number;
   timeoutMs: number;
   pollMs: number;
+  /** claude_routine sinks (Claude window wake-up); missing file = off. Shared format with agent_events.py notify. */
+  routineConfig?: string;
 }
 
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): XhConfig | undefined {
@@ -58,6 +61,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): XhConfig | 
     backoffCapSec: 3600,
     timeoutMs: 10_000,
     pollMs: 2_000,
+    routineConfig: env.XH_EVENTS_ROUTINE_CONFIG || "/etc/ai-agent-events/notify.json",
   };
 }
 
@@ -103,6 +107,7 @@ interface State {
   subscriptions: Record<string, Subscription>;
   outbox: OutboxRow[];
   seen: string[];
+  routine?: Record<string, SinkState>;
 }
 
 export class RpcError extends Error {
@@ -117,6 +122,15 @@ export class RpcError extends Error {
 }
 
 export class StateError extends Error {}
+
+/** Journal fields the Claude summary uses; kind/status come from the already-validated event. */
+function routineRecord(line: string, event: XhEvent): RoutineRecord {
+  const rec = JSON.parse(line) as Record<string, unknown>;
+  const str = (v: unknown, n: number) => (typeof v === "string" && v ? v.replace(/\s+/g, " ").slice(0, n) : undefined);
+
+  return { id: event.id, at: str(rec.at, 40), kind: event.data.kind, source: str(rec.source, 20), card: event.data.scene_id ?? undefined,
+    name: str(rec.name, 120), status: str(rec.status, 60), detail: event.data.excerpt ?? undefined };
+}
 
 export function subscriptionId(principal: string, url: string, name: string, args: EventArguments): string {
   return `sub_${createHash("sha256").update(JSON.stringify([principal, url, name, args])).digest("hex").slice(0, 32)}`;
@@ -143,9 +157,10 @@ export class XhEventService {
   private delivering = false;
   private lastError: string | null = null;
   private readonly recentEvents: XhEvent[] = [];
+  private routine: RoutineNotifier | null = null;
 
   constructor(cfg: XhConfig, transport: Transport = httpsTransport, resolver: Resolver = systemResolver,
-    now: () => number = Date.now, log: (msg: string) => void = () => {}) {
+    now: () => number = Date.now, log: (msg: string) => void = () => {}, routineFire?: Fire) {
     this.cfg = cfg;
     this.transport = transport;
     this.resolver = resolver;
@@ -154,6 +169,21 @@ export class XhEventService {
     this.state = this.load();
     this.seenSet = new Set(this.state.seen);
     this.baseline();
+    if (cfg.routineConfig) {
+      // Isolated: a bad routine config only turns off Claude wake-up, never the rest.
+      try {
+        const rc = loadRoutineConfig(cfg.routineConfig);
+        if (rc) {
+          this.state.routine ??= {};
+          this.routine = new RoutineNotifier(rc, this.state.routine, routineFire, now, log);
+          log(`claude wake-up on: ${rc.sinks.map((x) => x.id).join(",")}`);
+        } else {
+          log(`claude wake-up off: ${cfg.routineConfig} not found`);
+        }
+      } catch (error) {
+        log(`claude wake-up off: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
 
   /** Only a missing file starts fresh; any other read or parse error refuses to run (state is never overwritten). */
@@ -267,6 +297,11 @@ export class XhEventService {
     } catch (error) {
       this.note(error, "deliver");
     }
+    try {
+      if (this.routine && await this.routine.flush()) this.save();
+    } catch (error) {
+      this.note(error, "routine");
+    }
   }
 
   /** In-memory read view for the xh_events_recent tool (since process start). */
@@ -321,7 +356,11 @@ export class XhEventService {
           break;
         }
         for (const line of buf.subarray(0, lastNewline).toString("utf8").split("\n")) {
-          for (const event of fromJournalLine(this.cfg.project, line)) count += this.publish(event);
+          let fresh = 0;
+          const events = fromJournalLine(this.cfg.project, line);
+          for (const event of events) fresh += this.publish(event);
+          count += fresh;
+          if (fresh && this.routine) this.routine.offer(routineRecord(line, events[0]!));
         }
         this.state.journal.offset += lastNewline + 1;
       }
