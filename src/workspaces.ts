@@ -12,6 +12,7 @@ import type {
 import { mkdir, opendir, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
+import { xhWalkContextFiles } from "./xh/fast-open.js"; // [xh]
 import type { ServerConfig } from "./config.js";
 import {
   createManagedWorktree,
@@ -719,7 +720,7 @@ export class WorkspaceRegistry {
 
     const discovered: AvailableAgentsFile[] = [];
 
-    await walkWorkspace(root, async (path, entry) => {
+    await xhWalkContextFiles(root, CONTEXT_FILE_NAMES, SKIPPED_CONTEXT_DIRS, walkWorkspace, async (path, entry) => { // [xh]
       if (!entry.isFile()) return;
 
       if (!CONTEXT_FILE_NAMES.has(entry.name)) return;

@@ -16,7 +16,7 @@ isolated from scheduling, as above.
 | `xh` (default branch) | Latest upstream release tag + our commits. Deployed from here. |
 | `src/xh/` | All fork code: `events.ts` `signing.ts` `netguard.ts` `service.ts` `index.ts` + tests. |
 | `XH.md`, `xh/` | This document, the sync script and the on/off switch. |
-| Upstream files | Lines ending in `// [xh]` (3 in `src/server.ts`, 1 in `oxlint.config.ts`) and `version` in `package.json` (`<upstream>-xh.<n>`). |
+| Upstream files | Lines ending in `// [xh]` (3 in `src/server.ts`, 2 in `src/workspaces.ts`, 2 in `src/review-checkpoints.ts`, 1 in `oxlint.config.ts`) and `version` in `package.json` (`<upstream>-xh.<n>`). |
 
 Tags: `xh-<upstream version>.<n>`, e.g. `xh-1.1.1.1` = upstream v1.1.1 + fork build 1.
 
@@ -71,6 +71,17 @@ Settings (environment, all optional except the switch): `XH_EVENTS_ENABLED=1`, `
   metadata summary in the same wording as `agent_events.py`; agents' words are never sent (read `ref`).
   A failed fire keeps the backlog and backs off; a missing config just leaves wake-up off; a bad config turns off
   wake-up only. The token is created by the owner at claude.ai/code/routines and never goes into chat or Git.
+
+## Faster open_workspace (`src/xh/fast-open.ts`)
+
+Always on (set `XH_FAST_OPEN=0` in the service environment to get upstream behaviour back). Upstream `open_workspace`
+walked every directory under the root looking for nested `AGENTS.md` / `CLAUDE.md`, including git-ignored ones
+(jeecgbootXH keeps ~70 worktrees under the ignored `workspace/`: about a million entries, 40–80 s), and its review
+snapshot re-hashed every tracked file from an empty-stat index (~8 s). The fork lists instruction files with
+`git ls-files --cached --others --exclude-standard` (ignored paths and nested repositories are not listed; upstream's
+skipped names such as `node_modules` still apply) and seeds the snapshot index from the repository's index with
+`read-tree --reset <parent>` (same tree, stat cache kept, copy dated one second earlier for racy-git safety).
+Outside Git or on any Git error both fall back to the upstream code.
 
 ## Sync upstream
 

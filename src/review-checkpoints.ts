@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { git, getGitEligibility, safeWorkspaceRefSegment } from "./git.js";
+import { xhSeedSnapshotIndex } from "./xh/fast-open.js"; // [xh]
 
 export type ReviewSince = "last_shown" | "workspace_open";
 
@@ -323,6 +324,7 @@ async function createWorkingTreeSnapshot(gitRoot: string, parent?: string): Prom
   const env = checkpointEnv(indexPath);
 
   try {
+    if (!(await xhSeedSnapshotIndex(gitRoot, indexPath, parent, env))) // [xh]
     await git(gitRoot, parent ? ["read-tree", parent] : ["read-tree", "--empty"], { env });
     await git(gitRoot, ["add", "-A", "--", "."], { env });
     const tree = (await git(gitRoot, ["write-tree"], { env })).stdout.trim();
