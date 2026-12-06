@@ -51,6 +51,7 @@ import { conversationScopeIdFromRequestMeta } from "./request-meta.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
 import { formatPathForPrompt } from "./skills.js";
 import { DEVSPACE_VERSION } from "./version.js";
+import { xhExtendServer, xhHandleRpc } from "./xh/index.js"; // [xh]
 import { createWorkspaceStore } from "./workspace-store.js";
 import { WorkspaceActivityJournal } from "./workspace-activity-journal.js";
 import { WorkspaceActivityStore } from "./workspace-activity-store.js";
@@ -1169,6 +1170,7 @@ export function createServer(
     );
 
     bind(adapter.registrationTarget);
+    xhExtendServer(adapter.server, adapter.registrationTarget); // [xh]
 
     return adapter.server;
   }, {
@@ -1313,6 +1315,8 @@ export function createServer(
       mcpName: req.header("mcp-name"),
       ...rpcRequestLogFields(req.body),
     });
+
+    if (await xhHandleRpc(req.auth?.clientId, req.body, (payload) => res.json(payload))) return; // [xh]
 
     if (!normalizeCachedWorkspaceArgument(req.body)) {
       // SAFETY: The surrounding checks or construction already match this type.

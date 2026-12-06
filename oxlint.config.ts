@@ -14,6 +14,7 @@ export default defineConfig({
     ".roo/**",
     ".windsurf/**",
     "dist/**",
+    "src/xh/**", // [xh] fork extension: covered by tsc + src/xh/xh.test.ts
     "node_modules/**",
     "releases/**",
     ".devspace-dev/**",
