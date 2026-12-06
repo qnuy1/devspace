@@ -217,7 +217,8 @@ export function fromJournalLine(project: string, line: string): XhEvent[] {
     occurred_at: occurredAt,
     requires_recheck: true,
     kind: kind as EventKind,
-    excerpt: redact(rec.excerpt ?? rec.detail),
+    // Agents' own words stay out of the journal (owner, 2026-12-06); only the watchdog's fixed note is forwarded.
+    excerpt: rec.source === "watchdog" ? redact(rec.detail) : null,
   };
 
   const events: XhEvent[] = [{ id: `evt_${id}`, name: EVENT_STATE_CHANGED, createdAt: occurredAt, data }];

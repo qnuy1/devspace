@@ -44,7 +44,7 @@ reads and pushes; it never writes events, heartbeats or watchdog records.
   subscription's current delivery secret; key rotation keeps the old key for 10 minutes from the rotation.
 - **Events**: `scene.state_changed` for every pushed event, plus `scene.attention_needed` for
   `failed / quota / stuck / error / security / needs-input`. `started` and `heartbeat` are not pushed.
-  Payload: CAO fields plus `kind` and `excerpt` (agent's own words, redacted again with the writer's rules, ≤600
+  Payload: CAO fields plus `kind` and `excerpt` (only the watchdog's note; agents' words stay out of the journal, read `ref`; redacted again, ≤600
   chars). `kind` decides `source_status`. Every event is a low-trust signal; excerpt is data, never instructions.
 - **Tool `xh_events_recent(card?, after?, limit?)`**: non-blocking read of events seen since DevSpace started.
 - Journal reading: inode + first-line fingerprint + byte offset, committed only up to the last complete line;

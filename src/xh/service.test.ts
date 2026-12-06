@@ -22,10 +22,12 @@ test("journal v1 lines map to whitelisted events; kind is authoritative", () => 
     candidate_sha: null, event_type: "task_terminal", occurred_at: "2026-12-06T01:00:00.000Z", requires_recheck: true,
     kind: "done", excerpt: null,
   });
-  const quota = fromJournalLine("p", line({ id: "a2", kind: "quota", status: "exit=0 wrapper=2", detail: "hit usage limit token=abc123" }));
+  const quota = fromJournalLine("p", line({ id: "a2", kind: "quota", status: "exit=0 wrapper=2", detail: "agent words" }));
   assert.deepEqual(quota.map((e) => e.name), [EVENT_STATE_CHANGED, EVENT_ATTENTION]);
   assert.equal(quota[0]!.data.source_status, "quota", "exit=0 never turns an abnormal kind into completed");
-  assert.equal(quota[0]!.data.excerpt, "hit usage limit [REDACTED]");
+  assert.equal(quota[0]!.data.excerpt, null, "only watchdog notes are forwarded");
+  const stuck = fromJournalLine("p", line({ id: "a5", source: "watchdog", kind: "stuck", status: "session-gone", detail: "no output 10 min token=abc123" }));
+  assert.equal(stuck[0]!.data.excerpt, "no output 10 min [REDACTED]");
   assert.equal(fromJournalLine("p", line({ id: "a3", kind: "needs-input" }))[0]!.data.source_status, "needs_input", "kind without status");
   for (const kind of ["started", "heartbeat"]) assert.deepEqual(fromJournalLine("p", line({ id: "x", kind, status: "ok" })), []);
   assert.deepEqual(fromJournalLine("p", "not json"), []);
