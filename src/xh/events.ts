@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 // [xh] Event model ported from the CAO event service (S-61/S-372).
 // Only whitelisted metadata leaves this module; journal text is never an instruction.
 
@@ -103,6 +104,15 @@ function clean(value: unknown, re: RegExp): string | null {
   return typeof value === "string" && re.test(value) ? value : null;
 }
 
+/** Stable task id: the name itself when it is already a token, else a readable prefix plus a hash (no collisions). */
+export function taskId(value: unknown): string | null {
+  if (typeof value !== "string" || !value) return null;
+  if (TOKEN_RE.test(value)) return value;
+  const readable = value.replace(/[^A-Za-z0-9_.:-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 54);
+
+  return `${readable}~${createHash("sha256").update(value).digest("hex").slice(0, 8)}`.replace(/^~/, "t~");
+}
+
 function token(value: unknown): string | null {
   if (typeof value !== "string" || !value) return null;
   const text = value.replace(/[^A-Za-z0-9_.:-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 64);
@@ -116,16 +126,6 @@ export function normalizeTime(value: unknown): string {
   if (Number.isNaN(date.getTime())) throw new ValidationError("occurred_at must be ISO-8601");
 
   return date.toISOString();
-}
-
-/** agent_events.py status → CAO source_status vocabulary. */
-export function mapStatus(status: string): string {
-  const exit = /^exit=(-?\d+)$/.exec(status.trim());
-
-  if (exit) return exit[1] === "0" ? "completed" : "failed";
-  const mapped = status.trim().toLowerCase().replace(/[^a-z_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 48);
-
-  return STATUS_RE.test(mapped) ? mapped : "unknown";
 }
 
 /** Journal kind (v1 field); inferred from status for lines written before v1. */
@@ -148,16 +148,19 @@ export function inferKind(kind: unknown, status: string): JournalKind {
   return "failed";
 }
 
+// Same rules as the writer (agent_events.py REDACT, d880542): auth headers → structured key/values →
+// known token shapes → long random strings → URL credentials. Applied to the whole field before flattening.
+const SECRET_KEYS = "[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key"
+  + "|credential|cookie|session[_-]?id)[A-Za-z0-9_.-]*";
 const SECRET_PATTERNS: RegExp[] = [
-  /\b(?:authorization|bearer|token|password|passwd|secret|api[-_]?key|cookie)\b\s*[:=]\s*(?:Bearer\s+)?\S+/gi,
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/g,
-  /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{12,}/g,
-  /\b(?:ghp|gho|ghs|ghu|github_pat)_[A-Za-z0-9_]{12,}/g,
-  /\bwhsec_[A-Za-z0-9+/=]{8,}/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
-  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
-  /\b[A-Za-z0-9+/_-]{40,}={0,2}/g,
+  /\b(?:proxy-)?authorization\b["']?\s*[:=][^\n]*/gi,
+  /\bbearer\s+[^\s"',;]{4,}/gi,
+  new RegExp(`["']?\\b${SECRET_KEYS}\\b["']?\\s*[:=]\\s*(?:"(?:\\\\.|[^"\\\\])*"?|'(?:\\\\.|[^'\\\\])*'?|[^\\s,;}]+)`, "gi"),
+  /\b[A-Z][A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASS|PASSWORD|PWD)[A-Z0-9_]*=(?:"(?:\\.|[^"\\])*"?|'[^']*'?|\S+)/g,
+  /\b(?:sk-ant-[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{16,}|whsec_[A-Za-z0-9+/=]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16}|xox[abpr]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*)/g,
+  /\b[A-Fa-f0-9]{48,}\b|[A-Za-z0-9+_-]{48,}={0,2}/g,
+  /:\/\/[^/\s:@]+:[^/\s@]+@/g,
 ];
 
 /** Second redaction pass (the writer redacts first). One line, at most 600 chars. */
@@ -165,7 +168,7 @@ export function redact(value: unknown): string | null {
   if (typeof value !== "string" || !value.trim()) return null;
   let text = value;
 
-  for (const re of SECRET_PATTERNS) text = text.replace(re, "[redacted]");
+  for (const re of SECRET_PATTERNS) text = text.replace(re, "[REDACTED]");
   // eslint-disable-next-line no-control-regex
   text = text.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
 
@@ -186,8 +189,9 @@ export function fromJournalLine(project: string, line: string): XhEvent[] {
   const rec = raw as Record<string, unknown>;
   const id = token(rec.id);
   const status = typeof rec.status === "string" ? rec.status : "";
+  const hasKind = typeof rec.kind === "string" && (KINDS as readonly string[]).includes(rec.kind);
 
-  if (!id || !status) return [];
+  if (!id || (!status && !hasKind)) return [];
   let occurredAt: string;
 
   try {
@@ -199,13 +203,14 @@ export function fromJournalLine(project: string, line: string): XhEvent[] {
   const kind = inferKind(rec.kind, status);
 
   if (SILENT_KINDS.has(kind)) return [];
-  const sourceStatus = mapStatus(status);
+  // v1: kind is authoritative; the exit code stays in the journal (ref/status) for the receipt re-check.
+  const sourceStatus = kind === "done" ? "completed" : kind.replace("-", "_");
 
   const data: EventData = {
     project,
     scene_id: clean(rec.card, SCENE_RE),
     writer_role: token(rec.source),
-    terminal_id: token(rec.name),
+    terminal_id: taskId(rec.name),
     source_status: sourceStatus,
     candidate_sha: clean(rec.sha, SHA_RE),
     event_type: "task_terminal",

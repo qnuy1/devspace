@@ -1,8 +1,7 @@
-// [xh] CAO-style MCP Events inside DevSpace: events/list, events/subscribe, events/unsubscribe,
-// signed webhook delivery, fed by the agent-events.jsonl journal (ai-rd-system S-372).
-// Disabled unless XH_EVENTS_JOURNAL is set. Events are low-trust signals, never acceptance.
+// [xh] CAO-style MCP Events (events/list, events/subscribe, events/unsubscribe)
+// with signed webhook delivery, fed by the agent-events.jsonl journal (v1). Events are low-trust signals.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, openSync, readFileSync, readSync, closeSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -13,12 +12,18 @@ import { GuardError, httpsTransport, parseCallback, pin, systemResolver, type Re
 import { SecretError, decodeSecret, webhookHeaders } from "./signing.js";
 
 export const VERIFICATION_ERROR = -32015;
+const INVALID_REQUEST = -32600;
 const INVALID_PARAMS = -32602;
+const INTERNAL = -32603;
 const FORBIDDEN = -32003;
 const NOT_FOUND = -32004;
 const PERMANENT_GUARD_REASONS = new Set(["invalid_url", "blocked_port", "ip_literal"]);
-const MAX_READ = 1024 * 1024;
-const RECENT_LIMIT = 500;
+const READ_CHUNK = 1024 * 1024;
+const MAX_CHUNKS_PER_TICK = 8;
+const SEEN_LIMIT = 20_000;
+const FINGERPRINT_BYTES = 4096; // the first line (journal lines carry a unique id), capped
+const MAX_ENVELOPE = 256 * 1024;
+const RECENT_LIMIT = 200;
 
 export interface XhConfig {
   journal: string;
@@ -35,16 +40,18 @@ export interface XhConfig {
 }
 
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): XhConfig | undefined {
-  const journal = env.XH_EVENTS_JOURNAL;
-
-  if (!journal) return undefined;
+  // Off by default: an installed fork is plain DevSpace until XH_EVENTS_ENABLED=1 (see XH.md, xh/events.sh).
+  if (env.XH_EVENTS_ENABLED !== "1") return undefined;
+  const journal = env.XH_EVENTS_JOURNAL || "/home/MyWorkspace/jeecgbootXH/ai-rd-system/logs/events/agent-events.jsonl";
 
   return {
     journal,
     project: env.XH_EVENTS_PROJECT || "jeecgbootXH",
     statePath: env.XH_EVENTS_STATE || join(homedir(), ".devspace", "xh-events-state.json"),
     allowedPorts: new Set((env.XH_EVENTS_ALLOWED_PORTS || "443").split(",").map(Number).filter(Number.isInteger)),
-    subscriptionTtlSec: Number(env.XH_EVENTS_SUBSCRIPTION_TTL_SECONDS || 24 * 3600),
+    // Short TTL: the borrowed DevSpace grant is only checked at subscribe/renew time, so a revoked grant
+    // stops receiving events within one TTL.
+    subscriptionTtlSec: Number(env.XH_EVENTS_SUBSCRIPTION_TTL_SECONDS || 3600),
     rotationWindowSec: 600,
     maxAttempts: Number(env.XH_EVENTS_MAX_ATTEMPTS || 8),
     backoffBaseSec: 5,
@@ -54,13 +61,19 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): XhConfig | 
   };
 }
 
+interface SecretEntry {
+  secret: string;
+  retireAt: number | null;
+}
+
 interface Subscription {
   id: string;
+  generation: number;
   principal: string;
   name: string;
   arguments: EventArguments;
   url: string;
-  secrets: { secret: string; addedAt: number }[];
+  secrets: SecretEntry[];
   refreshBefore: number;
   status: "active" | "gone" | "unsubscribed";
 }
@@ -68,165 +81,279 @@ interface Subscription {
 interface OutboxRow {
   id: string;
   subscriptionId: string;
+  generation: number;
   eventId: string;
+  body: string;
   attempts: number;
   nextAt: number;
   status: "pending" | "delivered" | "failed" | "cancelled";
   reason?: string;
 }
 
-interface State {
+interface JournalPos {
+  status: "uninit" | "missing" | "tracking";
   inode: number | null;
-  offset: number | null;
+  offset: number;
+  fingerprint: string | null;
+}
+
+interface State {
+  version: 2;
+  journal: JournalPos;
   subscriptions: Record<string, Subscription>;
   outbox: OutboxRow[];
-  recent: XhEvent[];
+  seen: string[];
 }
 
 export class RpcError extends Error {
-  constructor(readonly code: number, message: string, readonly data?: Record<string, unknown>) {
+  readonly code: number;
+  readonly data?: Record<string, unknown>;
+
+  constructor(code: number, message: string, data?: Record<string, unknown>) {
     super(message);
+    this.code = code;
+    this.data = data;
   }
 }
 
-export function subscriptionId(principal: string, url: string, name: string, args: EventArguments): string {
-  const key = JSON.stringify([principal, url, name, args]);
+export class StateError extends Error {}
 
-  return `sub_${createHash("sha256").update(key).digest("hex").slice(0, 32)}`;
+export function subscriptionId(principal: string, url: string, name: string, args: EventArguments): string {
+  return `sub_${createHash("sha256").update(JSON.stringify([principal, url, name, args])).digest("hex").slice(0, 32)}`;
+}
+
+function freshState(): State {
+  return { version: 2, journal: { status: "uninit", inode: null, offset: 0, fingerprint: null }, subscriptions: {}, outbox: [], seen: [] };
+}
+
+function errorCode(error: unknown): string | undefined {
+  return error && typeof error === "object" && "code" in error ? String((error as { code: unknown }).code) : undefined;
 }
 
 export class XhEventService {
+  readonly cfg: XhConfig;
+  private readonly transport: Transport;
+  private readonly resolver: Resolver;
+  private readonly now: () => number;
+  private readonly log: (msg: string) => void;
   private state: State;
-  private partial = "";
-  private timer: NodeJS.Timeout | undefined;
-  private busy = false;
+  private seenSet: Set<string>;
+  private ingestTimer: NodeJS.Timeout | undefined;
+  private deliverTimer: NodeJS.Timeout | undefined;
+  private delivering = false;
+  private lastError: string | null = null;
+  private readonly recentEvents: XhEvent[] = [];
 
-  constructor(
-    readonly cfg: XhConfig,
-    private readonly transport: Transport = httpsTransport,
-    private readonly resolver: Resolver = systemResolver,
-    private readonly now: () => number = Date.now,
-  ) {
+  constructor(cfg: XhConfig, transport: Transport = httpsTransport, resolver: Resolver = systemResolver,
+    now: () => number = Date.now, log: (msg: string) => void = () => {}) {
+    this.cfg = cfg;
+    this.transport = transport;
+    this.resolver = resolver;
+    this.now = now;
+    this.log = log;
     this.state = this.load();
+    this.seenSet = new Set(this.state.seen);
+    this.baseline();
   }
 
+  /** Only a missing file starts fresh; any other read or parse error refuses to run (state is never overwritten). */
   private load(): State {
+    let text: string;
     try {
-      const parsed = JSON.parse(readFileSync(this.cfg.statePath, "utf8")) as State;
-
-      return { inode: parsed.inode ?? null, offset: parsed.offset ?? null, subscriptions: parsed.subscriptions ?? {},
-        outbox: parsed.outbox ?? [], recent: parsed.recent ?? [] };
-    } catch {
-      return { inode: null, offset: null, subscriptions: {}, outbox: [], recent: [] };
+      text = readFileSync(this.cfg.statePath, "utf8");
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return freshState();
+      throw new StateError(`state unreadable: ${errorCode(error) ?? "error"}`);
     }
+    let parsed: State;
+    try {
+      parsed = JSON.parse(text) as State;
+    } catch {
+      throw new StateError("state is not valid JSON");
+    }
+    if (parsed?.version !== 2 || !parsed.journal || !parsed.subscriptions || !Array.isArray(parsed.outbox)) {
+      throw new StateError("state has an unknown shape");
+    }
+
+    return { ...parsed, seen: Array.isArray(parsed.seen) ? parsed.seen : [] };
   }
 
   private save(): void {
+    this.state.seen = [...this.seenSet].slice(-SEEN_LIMIT);
+    this.seenSet = new Set(this.state.seen);
     mkdirSync(dirname(this.cfg.statePath), { recursive: true, mode: 0o700 });
-    const tmp = `${this.cfg.statePath}.${process.pid}.tmp`;
+    const tmp = `${this.cfg.statePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     writeFileSync(tmp, JSON.stringify(this.state), { mode: 0o600 });
     renameSync(tmp, this.cfg.statePath);
   }
 
-  start(): void {
-    if (this.timer) return;
-    this.timer = setInterval(() => void this.tick(), this.cfg.pollMs);
-    this.timer.unref();
-  }
-
-  stop(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = undefined;
-  }
-
-  async tick(): Promise<void> {
-    if (this.busy) return;
-    this.busy = true;
-
+  /** First start: events already in the journal are history (replay:false). A missing journal means
+   * everything that later appears in it is new. Runs before any subscription can be accepted. */
+  private baseline(): void {
+    if (this.state.journal.status !== "uninit") return;
+    let fd: number;
     try {
-      this.ingestJournal();
-      await this.deliverDue();
-    } finally {
-      this.busy = false;
-    }
-  }
-
-  /** Read new journal lines. First run starts at the current end: no replay of history. */
-  ingestJournal(): number {
-    if (!existsSync(this.cfg.journal)) return 0;
-    const { size, ino } = statSync(this.cfg.journal);
-
-    // Journal replaced (new inode) or truncated: read the new file from the start.
-    if (this.state.offset !== null && (ino !== this.state.inode || size < this.state.offset)) {
-      this.state.offset = 0;
-      this.state.inode = ino;
-      this.partial = "";
-    }
-
-    if (this.state.offset === null) {
-      this.state.offset = size;
-      this.state.inode = ino;
+      fd = openSync(this.cfg.journal, "r");
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") throw error;
+      this.state.journal = { status: "missing", inode: null, offset: 0, fingerprint: null };
       this.save();
 
-      return 0;
+      return;
     }
-
-    if (size === this.state.offset) return 0;
-    const length = Math.min(size - this.state.offset, MAX_READ);
-    const buf = Buffer.alloc(length);
-    const fd = openSync(this.cfg.journal, "r");
-
     try {
-      readSync(fd, buf, 0, length, this.state.offset);
+      const st = fstatSync(fd);
+      const lastNewline = this.lastNewlineBefore(fd, st.size);
+      this.state.journal = { status: "tracking", inode: st.ino, offset: lastNewline, fingerprint: this.fingerprint(fd, lastNewline) };
     } finally {
       closeSync(fd);
     }
+    this.save();
+  }
 
-    this.state.offset += length;
-    const lines = (this.partial + buf.toString("utf8")).split("\n");
-    this.partial = lines.pop() ?? "";
-    let count = 0;
+  private lastNewlineBefore(fd: number, size: number): number {
+    const span = Math.min(size, READ_CHUNK);
+    const buf = Buffer.alloc(span);
+    const n = readSync(fd, buf, 0, span, size - span);
+    const idx = buf.subarray(0, n).lastIndexOf(0x0a);
 
-    for (const line of lines) {
-      for (const event of fromJournalLine(this.cfg.project, line)) {
-        this.publish(event);
-        count += 1;
-      }
+    return idx < 0 ? (size > span ? size : 0) : size - span + idx + 1;
+  }
+
+  /** Hash of the first line (within the bytes already consumed), so a rewritten file is noticed even on the same inode. */
+  private fingerprint(fd: number, limit: number): string | null {
+    const span = Math.min(limit, FINGERPRINT_BYTES);
+    if (span <= 0) return null;
+    const buf = Buffer.alloc(span);
+    const n = readSync(fd, buf, 0, span, 0);
+    const nl = buf.subarray(0, n).indexOf(0x0a);
+
+    return createHash("sha256").update(buf.subarray(0, nl < 0 ? n : nl + 1)).digest("hex");
+  }
+
+  start(): void {
+    if (this.ingestTimer) return;
+    this.ingestTimer = setInterval(() => this.safeIngest(), this.cfg.pollMs);
+    this.deliverTimer = setInterval(() => void this.safeDeliver(), 1000);
+    this.ingestTimer.unref();
+    this.deliverTimer.unref();
+  }
+
+  stop(): void {
+    clearInterval(this.ingestTimer);
+    clearInterval(this.deliverTimer);
+    this.ingestTimer = undefined;
+    this.deliverTimer = undefined;
+  }
+
+  private note(error: unknown, where: string): void {
+    const msg = `${where}: ${error instanceof Error ? error.message : String(error)}`;
+    if (msg !== this.lastError) this.log(`events ${msg}`);
+    this.lastError = msg;
+  }
+
+  private safeIngest(): void {
+    try {
+      this.ingestJournal();
+      if (this.lastError?.startsWith("ingest")) this.lastError = null;
+    } catch (error) {
+      this.note(error, "ingest");
     }
+  }
 
+  private async safeDeliver(): Promise<void> {
+    try {
+      await this.deliverDue();
+    } catch (error) {
+      this.note(error, "deliver");
+    }
+  }
+
+  /** In-memory read view for the xh_events_recent tool (since process start). */
+  recent(limit = 20, card?: string, after?: string): XhEvent[] {
+    this.safeIngest();
+    let events = this.recentEvents;
+    if (after) {
+      const index = events.findIndex((e) => e.id === after);
+      if (index >= 0) events = events.slice(index + 1);
+    }
+    if (card) events = events.filter((e) => e.data.scene_id === card);
+
+    return events.slice(-Math.max(1, Math.min(limit, 100)));
+  }
+
+  health(): Record<string, unknown> {
+    const active = Object.values(this.state.subscriptions).filter((s) => s.status === "active" && s.refreshBefore > this.now());
+
+    return { journal: this.state.journal.status, offset: this.state.journal.offset, subscriptions: active.length,
+      pending: this.state.outbox.filter((r) => r.status === "pending").length, lastError: this.lastError };
+  }
+
+  /** Read complete new lines. Position = inode + byte offset of the last complete line; a half line is never read. */
+  ingestJournal(): number {
+    let fd: number;
+    try {
+      fd = openSync(this.cfg.journal, "r");
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return 0;
+      throw error;
+    }
+    let count = 0;
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) throw new Error("journal is not a regular file");
+      const pos = this.state.journal;
+      const replaced = pos.status === "tracking" && (st.ino !== pos.inode || st.size < pos.offset
+        || (pos.fingerprint !== null && this.fingerprint(fd, Math.min(pos.offset, FINGERPRINT_BYTES)) !== pos.fingerprint));
+      if (pos.status !== "tracking" || replaced) {
+        this.state.journal = { status: "tracking", inode: st.ino, offset: 0, fingerprint: null };
+      }
+      for (let i = 0; i < MAX_CHUNKS_PER_TICK; i += 1) {
+        const offset = this.state.journal.offset;
+        if (offset >= st.size) break;
+        const buf = Buffer.alloc(Math.min(READ_CHUNK, st.size - offset));
+        const n = readSync(fd, buf, 0, buf.length, offset);
+        if (n <= 0) break;
+        const lastNewline = buf.subarray(0, n).lastIndexOf(0x0a);
+        if (lastNewline < 0) {
+          // A line longer than one chunk is malformed: skip past it; its tail fails to parse and is dropped.
+          if (n === READ_CHUNK) this.state.journal.offset += n;
+          break;
+        }
+        for (const line of buf.subarray(0, lastNewline).toString("utf8").split("\n")) {
+          for (const event of fromJournalLine(this.cfg.project, line)) count += this.publish(event);
+        }
+        this.state.journal.offset += lastNewline + 1;
+      }
+      if (this.state.journal.fingerprint === null && this.state.journal.offset > 0) {
+        this.state.journal.fingerprint = this.fingerprint(fd, Math.min(this.state.journal.offset, FINGERPRINT_BYTES));
+      }
+    } finally {
+      closeSync(fd);
+    }
     this.save();
 
     return count;
   }
 
-  publish(event: XhEvent): void {
-    if (this.state.recent.some((e) => e.id === event.id)) return;
-    this.state.recent.push(event);
-
-    if (this.state.recent.length > RECENT_LIMIT) this.state.recent.splice(0, this.state.recent.length - RECENT_LIMIT);
+  /** Queue an event for every matching live subscription. The envelope is frozen into the outbox row. */
+  publish(event: XhEvent): number {
+    if (this.seenSet.has(event.id)) return 0;
+    this.seenSet.add(event.id);
+    if (event.name === EVENT_DEFINITIONS[0]!.name) {
+      this.recentEvents.push(event);
+      if (this.recentEvents.length > RECENT_LIMIT) this.recentEvents.shift();
+    }
+    const body = envelope(event);
     const now = this.now();
-
     for (const sub of Object.values(this.state.subscriptions)) {
       if (sub.status !== "active" || sub.refreshBefore <= now || sub.name !== event.name) continue;
-
       if (!matches(sub.arguments, event.data)) continue;
-      this.state.outbox.push({ id: `out_${randomBytes(8).toString("hex")}`, subscriptionId: sub.id,
-        eventId: event.id, attempts: 0, nextAt: now, status: "pending" });
-    }
-  }
-
-  recent(limit = 20, card?: string, after?: string): XhEvent[] {
-    let events = this.state.recent.filter((e) => e.name === EVENT_DEFINITIONS[0]!.name);
-
-    if (after) {
-      const index = events.findIndex((e) => e.id === after);
-
-      if (index >= 0) events = events.slice(index + 1);
+      this.state.outbox.push({ id: `out_${randomBytes(8).toString("hex")}`, subscriptionId: sub.id, generation: sub.generation,
+        eventId: event.id, body, attempts: 0, nextAt: now, status: "pending" });
     }
 
-    if (card) events = events.filter((e) => e.data.scene_id === card);
-
-    return events.slice(-Math.max(1, Math.min(limit, 100)));
+    return 1;
   }
 
   private backoff(attempts: number): number {
@@ -234,82 +361,88 @@ export class XhEventService {
   }
 
   private activeSecrets(sub: Subscription): string[] {
-    const cutoff = this.now() - this.cfg.rotationWindowSec * 1000;
+    const now = this.now();
 
-    return sub.secrets.filter((s, i) => i === 0 || s.addedAt >= cutoff).map((s) => s.secret);
+    return sub.secrets.filter((s) => s.retireAt === null || s.retireAt > now).map((s) => s.secret);
   }
 
+  private live(sub: Subscription | undefined): boolean {
+    return sub !== undefined && sub.status === "active" && sub.refreshBefore > this.now();
+  }
+
+  /** Each due row is delivered on its own deadline, concurrently, so one slow receiver never blocks the rest. */
   async deliverDue(limit = 20): Promise<number> {
-    const now = this.now();
-    const due = this.state.outbox.filter((r) => r.status === "pending" && r.nextAt <= now).slice(0, limit);
+    if (this.delivering) return 0;
+    this.delivering = true;
+    try {
+      const now = this.now();
+      const due = this.state.outbox.filter((r) => r.status === "pending" && r.nextAt <= now).slice(0, limit);
+      await Promise.allSettled(due.map((row) => this.deliverOne(row)
+        .catch(() => this.finish(row, "pending", row.attempts + 1, "delivery_error"))));
+      this.state.outbox = this.state.outbox.filter((r) => r.status === "pending").concat(
+        this.state.outbox.filter((r) => r.status !== "pending").slice(-200));
+      if (due.length) this.save();
 
-    for (const row of due) {
-      await this.deliverOne(row).catch(() => this.finish(row, "pending", row.attempts + 1, "delivery_error"));
+      return due.length;
+    } finally {
+      this.delivering = false;
     }
-
-    // Keep finished rows briefly for the subscriptions tool, then drop them.
-    this.state.outbox = this.state.outbox.filter((r) => r.status === "pending").concat(
-      this.state.outbox.filter((r) => r.status !== "pending").slice(-200));
-
-    if (due.length) this.save();
-
-    return due.length;
   }
 
   private finish(row: OutboxRow, status: OutboxRow["status"], attempts: number, reason?: string): void {
     row.attempts = attempts;
     row.reason = reason;
-
     if (status === "pending" && attempts >= this.cfg.maxAttempts) {
       row.status = "failed";
       row.reason = `max_attempts:${reason}`;
 
       return;
     }
-
     row.status = status;
-
     if (status === "pending") row.nextAt = this.now() + this.backoff(attempts);
   }
 
   private async deliverOne(row: OutboxRow): Promise<void> {
     const attempts = row.attempts + 1;
-    const sub = this.state.subscriptions[row.subscriptionId];
-
-    if (!sub || sub.status !== "active" || sub.refreshBefore <= this.now()) {
-      this.finish(row, "cancelled", row.attempts, sub?.status === "active" ? "expired" : "subscription_inactive");
-
-      return;
-    }
-
-    const event = this.state.recent.find((e) => e.id === row.eventId);
-
-    if (!event) {
-      this.finish(row, "cancelled", row.attempts, "event_evicted");
+    const found = this.state.subscriptions[row.subscriptionId];
+    if (!found || !this.live(found) || found.generation !== row.generation) {
+      this.finish(row, "cancelled", row.attempts, found?.status === "active" ? "expired" : "subscription_inactive");
 
       return;
     }
+    const sub = found;
+    if (Buffer.byteLength(row.body) > MAX_ENVELOPE) {
+      this.finish(row, "failed", attempts, "payload_too_large");
 
-    const body = envelope(event);
+      return;
+    }
     let status: number;
-
     try {
       const target = await pin(parseCallback(sub.url, this.cfg.allowedPorts), this.resolver);
-      status = (await this.transport(target, webhookHeaders(this.activeSecrets(sub), event.id, body, sub.id, this.now()), body,
-        this.cfg.timeoutMs)).status;
+      status = (await this.transport(target, webhookHeaders(this.activeSecrets(sub), row.eventId, row.body, sub.id, this.now()),
+        row.body, this.cfg.timeoutMs)).status;
     } catch (error) {
       const reason = error instanceof GuardError ? error.reason : "delivery_error";
       this.finish(row, PERMANENT_GUARD_REASONS.has(reason) ? "failed" : "pending", attempts, reason);
 
       return;
     }
-
     if (status >= 200 && status < 300) this.finish(row, "delivered", attempts);
     else if (status === 410) {
       this.finish(row, "failed", attempts, "gone");
       sub.status = "gone";
+      this.cancelPending(sub.id, "gone");
     } else if (status === 413) this.finish(row, "failed", attempts, "payload_too_large");
     else this.finish(row, "pending", attempts, status >= 300 && status < 400 ? "redirect" : "http_status");
+  }
+
+  private cancelPending(subId: string, reason: string, generation?: number): void {
+    for (const row of this.state.outbox) {
+      if (row.subscriptionId === subId && row.status === "pending" && (generation === undefined || row.generation === generation)) {
+        row.status = "cancelled";
+        row.reason = reason;
+      }
+    }
   }
 
   /** One-time challenge; the receiver must echo it with a 2xx response. */
@@ -317,7 +450,6 @@ export class XhEventService {
     const challenge = randomBytes(32).toString("base64url");
     const body = JSON.stringify({ type: "verification", challenge });
     let res;
-
     try {
       const target = await pin(parseCallback(url, this.cfg.allowedPorts), this.resolver);
       res = await this.transport(target, webhookHeaders([secret], `ver_${randomBytes(12).toString("hex")}`, body, subId, this.now()),
@@ -326,87 +458,83 @@ export class XhEventService {
       throw new RpcError(VERIFICATION_ERROR, "callback verification failed",
         { reason: error instanceof GuardError ? error.reason : "connect_error" });
     }
-
     if (res.status < 200 || res.status >= 300) {
       throw new RpcError(VERIFICATION_ERROR, "callback verification failed",
         { reason: res.status >= 300 && res.status < 400 ? "redirect" : "http_status" });
     }
-
     let echoed = res.body.trim();
-
     try {
       const parsed: unknown = JSON.parse(echoed);
-
-      if (parsed && typeof parsed === "object" && "challenge" in parsed) echoed = String(parsed.challenge);
+      if (parsed && typeof parsed === "object" && "challenge" in parsed) echoed = String((parsed as { challenge: unknown }).challenge);
     } catch {
       // plain-text echo
     }
-
     const a = Buffer.from(echoed);
     const b = Buffer.from(challenge);
-
     if (a.length !== b.length || !timingSafeEqual(a, b)) {
       throw new RpcError(VERIFICATION_ERROR, "callback verification failed", { reason: "challenge_mismatch" });
     }
   }
 
-  async subscribe(principal: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const name = params.name;
-
-    if (typeof name !== "string" || !EVENT_NAMES.has(name)) throw new RpcError(INVALID_PARAMS, "unknown event name");
-    let args: EventArguments;
-
+  private parseArgs(value: unknown): EventArguments {
     try {
-      args = canonicalArguments(params.arguments ?? {}, this.cfg.project);
+      return canonicalArguments(value ?? {}, this.cfg.project);
     } catch (error) {
       throw new RpcError(INVALID_PARAMS, error instanceof ValidationError ? error.message : "invalid arguments");
     }
+  }
 
+  async subscribe(principal: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const name = params.name;
+    if (typeof name !== "string" || !EVENT_NAMES.has(name)) throw new RpcError(INVALID_PARAMS, "unknown event name");
+    const args = this.parseArgs(params.arguments);
     const delivery = params.delivery as Record<string, unknown> | undefined;
-
     if (!delivery || typeof delivery !== "object" || delivery.mode !== "webhook") {
       throw new RpcError(INVALID_PARAMS, "delivery.mode must be webhook");
     }
-
-    const url = delivery.url;
-    const secret = delivery.secret;
-
+    const { url, secret } = delivery;
     try {
       decodeSecret(secret);
     } catch (error) {
       throw new RpcError(INVALID_PARAMS, error instanceof SecretError ? error.message : "invalid secret");
     }
-
     try {
       parseCallback(url, this.cfg.allowedPorts);
     } catch (error) {
       throw new RpcError(VERIFICATION_ERROR, "callback verification failed",
         { reason: error instanceof GuardError ? error.reason : "invalid_url" });
     }
-
-    const ttlMs = params.ttlMs;
     let ttlSec = this.cfg.subscriptionTtlSec;
-
+    const ttlMs = params.ttlMs;
     if (ttlMs !== undefined && ttlMs !== null) {
       if (typeof ttlMs !== "number" || !Number.isFinite(ttlMs) || ttlMs < 60_000) {
         throw new RpcError(INVALID_PARAMS, "ttlMs must be at least 60000");
       }
-
       ttlSec = Math.min(ttlSec, Math.floor(ttlMs / 1000));
     }
-
+    // Lines already written before this subscription are history for it (replay:false).
+    this.ingestJournal();
     const id = subscriptionId(principal, url as string, name, args);
     const existing = this.state.subscriptions[id];
-    const known = existing?.status === "active" && this.activeSecrets(existing).includes(secret as string);
-
+    const alive = existing !== undefined && this.live(existing);
+    const known = alive && this.activeSecrets(existing!).includes(secret as string);
     if (!known) await this.verifyCallback(id, url as string, secret as string);
     const now = this.now();
-
-    const secrets = existing?.status === "active" && !known
-      ? [{ secret: secret as string, addedAt: now }, ...existing.secrets.slice(0, 1)]
-      : existing?.secrets ?? [{ secret: secret as string, addedAt: now }];
-
-    this.state.subscriptions[id] = { id, principal, name, arguments: args, url: url as string, secrets,
+    let secrets: SecretEntry[];
+    let generation: number;
+    if (alive && existing) {
+      generation = existing.generation;
+      secrets = known ? existing.secrets.filter((s) => s.retireAt === null || s.retireAt > now)
+        // Rotation: the new key is current; the previous current key retires one window from now.
+        : [{ secret: secret as string, retireAt: null },
+          ...existing.secrets.filter((s) => s.retireAt === null).map((s) => ({ secret: s.secret, retireAt: now + this.cfg.rotationWindowSec * 1000 }))];
+    } else {
+      // New, expired, gone or unsubscribed: a fresh generation with only the key just verified.
+      generation = (existing?.generation ?? 0) + 1;
+      secrets = [{ secret: secret as string, retireAt: null }];
+      if (existing) this.cancelPending(id, "superseded");
+    }
+    this.state.subscriptions[id] = { id, generation, principal, name, arguments: args, url: url as string, secrets,
       refreshBefore: now + ttlSec * 1000, status: "active" };
     this.save();
 
@@ -414,73 +542,63 @@ export class XhEventService {
       truncated: params.cursor !== undefined && params.cursor !== null };
   }
 
+  /** Unsubscribe needs the subscription's current delivery secret as proof of ownership. */
   unsubscribe(principal: string, params: Record<string, unknown>): Record<string, unknown> {
+    const delivery = (params.delivery && typeof params.delivery === "object" ? params.delivery : {}) as Record<string, unknown>;
     let id = typeof params.id === "string" ? params.id : undefined;
-
+    const byId = id !== undefined;
     if (!id) {
       const name = params.name;
-      const delivery = params.delivery as Record<string, unknown> | undefined;
-
-      if (typeof name !== "string" || !EVENT_NAMES.has(name) || !delivery || typeof delivery.url !== "string") {
+      if (typeof name !== "string" || !EVENT_NAMES.has(name) || typeof delivery.url !== "string") {
         throw new RpcError(INVALID_PARAMS, "unsubscribe requires name, arguments and delivery.url");
       }
-
-      let args: EventArguments;
-
-      try {
-        args = canonicalArguments(params.arguments ?? {}, this.cfg.project);
-      } catch (error) {
-        throw new RpcError(INVALID_PARAMS, error instanceof ValidationError ? error.message : "invalid arguments");
-      }
-
-      id = subscriptionId(principal, delivery.url, name, args);
-
-      if (!this.state.subscriptions[id]) return {};
+      id = subscriptionId(principal, delivery.url, name, this.parseArgs(params.arguments));
     }
-
     const sub = this.state.subscriptions[id];
+    if (!sub || sub.principal !== principal || sub.status !== "active") {
+      if (byId) throw new RpcError(NOT_FOUND, "subscription not found");
 
-    if (!sub || sub.principal !== principal) throw new RpcError(NOT_FOUND, "subscription not found");
+      return {};
+    }
+    if (typeof delivery.secret !== "string" || !this.activeSecrets(sub).includes(delivery.secret)) {
+      throw new RpcError(FORBIDDEN, "current delivery secret required");
+    }
     sub.status = "unsubscribed";
+    this.cancelPending(sub.id, "unsubscribed");
     this.save();
 
     return {};
   }
 
-  subscriptions(principal: string): Record<string, unknown>[] {
-    return Object.values(this.state.subscriptions).filter((s) => s.principal === principal).map((s) => ({
-      id: s.id, name: s.name, arguments: s.arguments, status: s.status,
-      refreshBefore: new Date(s.refreshBefore).toISOString(),
-      deliveries: this.state.outbox.filter((r) => r.subscriptionId === s.id).slice(-5)
-        .map((r) => ({ eventId: r.eventId, status: r.status, attempts: r.attempts, reason: r.reason ?? null })),
-    }));
-  }
-
-  /** JSON-RPC methods this extension owns; undefined means "not ours, let the SDK handle it". */
-  async handleRpc(principal: string | undefined, body: unknown): Promise<Record<string, unknown> | undefined> {
+  /**
+   * JSON-RPC methods owned here. undefined = not ours (pass to DevSpace); null = a notification
+   * (no id): nothing is executed and nothing is returned.
+   */
+  async handleRpc(principal: string | undefined, body: unknown): Promise<Record<string, unknown> | null | undefined> {
     if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
     const msg = body as Record<string, unknown>;
     const method = msg.method;
-
     if (method !== "events/list" && method !== "events/subscribe" && method !== "events/unsubscribe") return undefined;
+    if (!("id" in msg)) return null;
     const id = typeof msg.id === "string" || typeof msg.id === "number" ? msg.id : null;
-    const params = (msg.params && typeof msg.params === "object" ? msg.params : {}) as Record<string, unknown>;
-
+    const fail = (code: number, message: string, data?: Record<string, unknown>) =>
+      ({ jsonrpc: "2.0", id, error: data ? { code, message, data } : { code, message } });
+    if (msg.jsonrpc !== "2.0" || id === null) return fail(INVALID_REQUEST, "invalid JSON-RPC request");
+    if (msg.params !== undefined && (msg.params === null || typeof msg.params !== "object" || Array.isArray(msg.params))) {
+      return fail(INVALID_PARAMS, "params must be an object");
+    }
+    const params = (msg.params ?? {}) as Record<string, unknown>;
     try {
-      if (method !== "events/list" && !principal) throw new RpcError(FORBIDDEN, "principal cannot subscribe");
-
-      const result = method === "events/list" ? { events: EVENT_DEFINITIONS }
-        : method === "events/subscribe" ? await this.subscribe(principal!, params)
-          : this.unsubscribe(principal!, params);
+      if (method === "events/list") return { jsonrpc: "2.0", id, result: { events: EVENT_DEFINITIONS } };
+      if (!principal) throw new RpcError(FORBIDDEN, "principal cannot subscribe");
+      const result = method === "events/subscribe" ? await this.subscribe(principal, params) : this.unsubscribe(principal, params);
 
       return { jsonrpc: "2.0", id, result };
     } catch (error) {
-      if (error instanceof RpcError) {
-        return { jsonrpc: "2.0", id, error: { code: error.code, message: error.message,
-          ...(error.data ? { data: error.data } : {}) } };
-      }
+      if (error instanceof RpcError) return fail(error.code, error.message, error.data);
+      this.note(error, "rpc");
 
-      return { jsonrpc: "2.0", id, error: { code: -32603, message: "Internal error" } };
+      return fail(INTERNAL, "Internal error");
     }
   }
 }

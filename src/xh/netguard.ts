@@ -9,8 +9,11 @@ import { BlockList, isIP } from "node:net";
 const MAX_RESPONSE_BYTES = 64 * 1024;
 
 export class GuardError extends Error {
-  constructor(readonly reason: string) {
+  readonly reason: string;
+
+  constructor(reason: string) {
     super(reason);
+    this.reason = reason;
   }
 }
 
@@ -42,11 +45,16 @@ for (const [net, prefix] of [
 }
 
 for (const [net, prefix] of [
-  ["::", 128], ["::1", 128], ["64:ff9b::", 96], ["100::", 64], ["2001::", 23],
-  ["2001:db8::", 32], ["2002::", 16], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8],
+  // Special-purpose blocks inside 2000::/3 (IANA IPv6 special registry). Everything outside 2000::/3 is
+  // rejected below by the allowlist, which covers ::, ::1, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, fc00::/7,
+  // fe80::/10, fec0::/10, ff00::/8 and any future local-use prefix.
+  ["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["2620:4f:8000::", 48], ["3fff::", 20], ["5f00::", 16],
 ] as const) {
   blocked.addSubnet(net, prefix, "ipv6");
 }
+
+const globalUnicast6 = new BlockList();
+globalUnicast6.addSubnet("2000::", 3, "ipv6");
 
 export function isPublicAddress(ip: string): boolean {
   const family = isIP(ip);
@@ -63,6 +71,8 @@ export function isPublicAddress(ip: string): boolean {
 
     return isPublicAddress([n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join("."));
   }
+
+  if (family === 6 && !globalUnicast6.check(ip, "ipv6")) return false;
 
   return !blocked.check(ip, family === 4 ? "ipv4" : "ipv6");
 }
@@ -112,7 +122,13 @@ export async function pin(target: Omit<Target, "ip">, resolver: Resolver): Promi
 export const httpsTransport: Transport = (target, headers, body, timeoutMs) =>
   new Promise((resolve, reject) => {
     const family = isIP(target.ip);
-
+    let settled = false;
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      fn();
+    };
     const req = request({
       host: target.host,
       servername: target.host,
@@ -120,9 +136,9 @@ export const httpsTransport: Transport = (target, headers, body, timeoutMs) =>
       path: `${target.url.pathname}${target.url.search}`,
       method: "POST",
       headers: { ...headers, "content-length": Buffer.byteLength(body) },
-      timeout: timeoutMs,
+      agent: false, // no pooled sockets: every request connects to the address checked for this attempt
       lookup: (_hostname, options, callback) => {
-        // SAFETY: Node passes either the single-address or `all` callback shape.
+        // Node passes either the single-address or the `all` callback shape.
         if ((options as { all?: boolean }).all) {
           (callback as (e: null, a: { address: string; family: number }[]) => void)(null, [{ address: target.ip, family }]);
         } else {
@@ -132,16 +148,26 @@ export const httpsTransport: Transport = (target, headers, body, timeoutMs) =>
     }, (res) => {
       const chunks: Buffer[] = [];
       let size = 0;
+      const finish = () => done(() => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
       res.on("data", (chunk: Buffer) => {
         size += chunk.length;
+        if (size <= MAX_RESPONSE_BYTES) {
+          chunks.push(chunk);
 
-        if (size <= MAX_RESPONSE_BYTES) chunks.push(chunk);
+          return;
+        }
+        // Enough to judge the response: stop reading instead of waiting for a slow sender.
+        finish();
+        req.destroy();
       });
-      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
-      res.on("error", () => reject(new GuardError("connect_error")));
+      res.on("end", finish);
+      res.on("error", () => done(() => reject(new GuardError("connect_error"))));
     });
-
-    req.on("timeout", () => req.destroy(new GuardError("timeout")));
-    req.on("error", (error) => reject(error instanceof GuardError ? error : new GuardError("connect_error")));
+    // One deadline for DNS-free connect, TLS, request and the whole response.
+    const deadline = setTimeout(() => {
+      done(() => reject(new GuardError("timeout")));
+      req.destroy();
+    }, timeoutMs);
+    req.on("error", (error) => done(() => reject(error instanceof GuardError ? error : new GuardError("connect_error"))));
     req.end(body);
   });

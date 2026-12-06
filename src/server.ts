@@ -1316,7 +1316,7 @@ export function createServer(
       ...rpcRequestLogFields(req.body),
     });
 
-    if (await xhHandleRpc(req.auth?.clientId, req.body, (payload) => res.json(payload))) return; // [xh]
+    if (await xhHandleRpc(req.auth?.clientId, req.body, (status, payload) => (payload ? res.status(status).json(payload) : res.status(status).end()))) return; // [xh]
 
     if (!normalizeCachedWorkspaceArgument(req.body)) {
       // SAFETY: The surrounding checks or construction already match this type.
